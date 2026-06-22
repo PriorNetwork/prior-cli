@@ -1,5 +1,9 @@
 # Changelog
 
+## [1.7.16] - 2026-06-11
+- **`file_list` now caps at 200 items** (directories first, then files, with an "…N more" note) — listing a huge directory like `C:\Windows\System32` no longer floods the model's context window. An unbounded listing could exceed the context limit and degrade the response
+- Narrow the path or use `file_search` / `file_glob` to dig into large directories
+
 ## [1.7.15] - 2026-06-07
 - Docs: repositioned Prior CLI as an agentic AI assistant (code, search, research, automate) across the README, npm description, and keywords — and documented surgical edits, codebase search, `@file` attachments, one-shot `prior run`, and the standalone exe
 
