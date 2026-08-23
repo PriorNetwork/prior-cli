@@ -57,6 +57,19 @@ Starts an interactive chat session. Prior is an agentic AI — it can read, writ
 | **Weather** | `what's the weather in tokyo` |
 | **Image generation** | `generate a sunset over the ocean` |
 | **Prior Network** | `show my prior profile` |
+| **Message a friend** | `message alex about the meeting moving to friday` |
+| **Username lookup** | `lookup someusername` |
+
+## Messaging
+
+Ask Prior to message someone on your Prior Network and it writes the draft for you:
+
+```
+> message alex about the meeting moving to friday
+```
+
+You get a preview before anything sends — `[s]end`, `[d]iscard`, `[r]egenerate` for a
+different take, or `[c]ustom` to say how you want it written instead.
 
 ## Agent mode
 
@@ -103,6 +116,7 @@ prior run --yes "in config.js bump the timeout to 30s"   # --yes auto-approves e
 | `/update` | Check for updates and install if behind (works for npm and the exe) |
 | `/uncensored` | Load Prior Uncensored model |
 | `/censored` | Load Prior Standard model |
+| `/beta` | Load Prior BETA model — slower, stronger reasoning |
 | `/exit` | Exit the CLI |
 
 ## Tips

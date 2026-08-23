@@ -190,6 +190,28 @@ const TOOL_HINTS = [
     hint: '[TOOL DIRECTIVE: You MUST call dns_lookup]',
   },
   {
+    tool: 'send_message',
+    patterns: [
+      /^\s*(message|msg|dm|text)\s+@?[A-Za-z0-9._-]{2,}/i,
+      /\b(send|shoot|drop)\s+(a\s+)?(message|dm|msg)\s+to\s+@?[A-Za-z0-9._-]{2,}/i,
+      /\btell\s+@?[A-Za-z0-9._-]{2,}\s+(that|about)\b/i,
+    ],
+    hint: '[TOOL DIRECTIVE: You MUST call send_message with the COMPLETE message text in the "message" argument — do not describe what you would say, do not ask the user to write it]',
+  },
+  {
+    // Organization-only. Gated so non-org users never get a directive for a
+    // tool that isn't in their system prompt.
+    tool: 'username_lookup',
+    orgOnly: true,
+    patterns: [
+      /\blook ?up\b\s+@?[A-Za-z0-9_-]{2,}\s*$/i,
+      /\b(look ?up|find|search for|trace|osint)\b.*\b(username|handle|social (media )?(account|profile))/i,
+      /\bwhat (sites?|platforms?|socials?)\b.*\b(is|does|has)\b/i,
+      /\bsocial (media )?(accounts?|profiles?)\b/i,
+    ],
+    hint: '[TOOL DIRECTIVE: You MUST call username_lookup — do NOT use ip_lookup, web_search, or url_fetch]',
+  },
+  {
     tool: 'ip_lookup',
     patterns: [
       /\bip lookup\b/i, /\blook up.*ip\b/i, /\bwhere is .+ hosted\b/i,
@@ -222,8 +244,9 @@ const TOOL_HINTS = [
   },
 ];
 
-function injectToolHint(text) {
-  for (const { patterns, hint } of TOOL_HINTS) {
+function injectToolHint(text, isOrg = false) {
+  for (const { patterns, hint, orgOnly } of TOOL_HINTS) {
+    if (orgOnly && !isOrg) continue;
     if (patterns.some(re => re.test(text))) {
       return `${hint}\n${text}`;
     }
@@ -529,6 +552,8 @@ const TOOL_ICONS = {
   generate_image:  '🎨',
   prior_feed:      '📰',
   prior_profile:   '👤',
+  username_lookup: '🔎',
+  send_message:    '✉️ ',
 };
 
 function toolIcon(name) {
@@ -647,6 +672,11 @@ function renderToolStart(name, args) {
       break;
     }
 
+    case 'send_message':
+      // the draft is rendered by the approval prompt, so keep this line quiet
+      process.stdout.write(`\n  ${icon}  ${c.bold('send_message')}  ${c.muted('→ @' + (args.to || '?'))}\n`);
+      break;
+
     case 'prior_feed':
       process.stdout.write(`\n  ${icon}  ${c.bold('prior_feed')}  ${c.muted('fetching…')}\n`);
       break;
@@ -665,6 +695,21 @@ function renderToolStart(name, args) {
 
 function hyperlink(text, url) {
   return `\x1b]8;;${url}\x1b\\${text}\x1b]8;;\x1b\\`;
+}
+
+// Username lookup results — one line per match, clickable where the terminal
+// supports OSC-8. Rendered from the tool output directly so the URLs are exact.
+function usernameLookupLines(preview) {
+  const hits = String(preview || '').split('\n')
+    .map(l => l.trim())
+    .filter(l => l.includes(' — ') && /https?:\/\//.test(l))
+    .map(l => {
+      const i = l.indexOf(' — ');
+      return { site: l.slice(0, i).trim(), url: l.slice(i + 3).trim() };
+    });
+  if (!hits.length) return [];
+  const w = Math.min(24, hits.reduce((m, h) => Math.max(m, h.site.length), 0));
+  return hits.map(h => `     ${c.dim(h.site.padEnd(w))}  ${c.muted(hyperlink(h.url, h.url))}`);
 }
 
 const PREVIEW_TOOLS = new Set(['file_read', 'run_command', 'web_search', 'url_fetch']);
@@ -734,6 +779,13 @@ function renderToolDone(name, summary, preview, weatherData) {
     return;
   }
 
+  // Username lookup — show every match, not a truncated preview
+  if (name === 'username_lookup') {
+    const rows = usernameLookupLines(preview);
+    if (rows.length) process.stdout.write('\n' + rows.join('\n') + '\n');
+    return;
+  }
+
   // Rich preview for certain tools
   if (preview && PREVIEW_TOOLS.has(name)) {
     const lines   = String(preview).split('\n').filter(l => l.trim());
@@ -775,6 +827,54 @@ function askConfirmKey(promptText, rl) {
         resolve(true);
       }
     });
+  });
+}
+
+// ── Message draft: preview, then send / discard / regenerate / custom ──
+function wrapText(text, width) {
+  const out = [];
+  for (const para of String(text).split('\n')) {
+    if (!para.trim()) { out.push(''); continue; }
+    let line = '';
+    for (const word of para.split(/\s+/)) {
+      if (line && (line + ' ' + word).length > width) { out.push(line); line = word; }
+      else line = line ? `${line} ${word}` : word;
+    }
+    if (line) out.push(line);
+  }
+  return out;
+}
+
+function askMessageApproval({ to, message }, rl) {
+  return new Promise(resolve => {
+    process.stdout.write(`\n  ${c.bold('Message to')} ${c.brand('@' + (to || '?'))}\n`);
+    drawBox(wrapText(message || '(empty)', 52).map(l => ({ text: l, color: c.brand })));
+
+    // Nothing gets sent to a real person without an interactive confirmation
+    if (!process.stdout.isTTY || !process.stdin.isTTY || !rl) {
+      process.stdout.write(c.warn('  ⚠ Not a TTY — not sending.\n\n'));
+      return resolve({ action: 'deny' });
+    }
+
+    const ask = () => rl.question(
+      `  ${c.muted('┤')} ${c.ok('[s]')}end  ${c.err('[d]')}iscard  ${c.warn('[r]')}egenerate  ${c.brand('[c]')}ustom  `,
+      ans => {
+        const key = (ans || '').trim().toLowerCase();
+        if (['s', 'send', 'y', 'yes'].includes(key))  { process.stdout.write('\n'); return resolve({ action: 'accept' }); }
+        if (['d', 'discard', 'n', 'no'].includes(key)) { process.stdout.write('\n'); return resolve({ action: 'deny' }); }
+        if (['r', 'regen', 'regenerate'].includes(key)) { process.stdout.write('\n'); return resolve({ action: 'regenerate' }); }
+        if (['c', 'custom'].includes(key)) {
+          return rl.question(`  ${c.muted('┤')} How should it be written instead?  `, fb => {
+            process.stdout.write('\n');
+            const feedback = (fb || '').trim();
+            resolve(feedback ? { action: 'custom', feedback } : { action: 'regenerate' });
+          });
+        }
+        // Deliberately no Enter-to-send default: this leaves the machine
+        process.stdout.write(c.muted('     pick one of s / d / r / c\n'));
+        ask();
+      });
+    ask();
   });
 }
 
@@ -924,7 +1024,7 @@ async function startChat(opts = {}) {
           .map(s => '@' + (s.isDir ? s.ref + '/' : s.ref));
         return [matches, '@' + at[1]];
       }
-      const cmds = ['/help', '/clear', '/censored', '/uncensored', '/login', '/logout', '/exit'];
+      const cmds = ['/help', '/clear', '/censored', '/uncensored', '/beta', '/login', '/logout', '/exit'];
       if (!line.startsWith('/')) return [[], line];
       const hits = cmds.filter(cmd => cmd.startsWith(line));
       return [hits, line];
@@ -983,6 +1083,7 @@ async function startChat(opts = {}) {
       { cmd: '/clear',       desc: 'Clear screen'      },
       { cmd: '/censored',    desc: 'Load Prior Standard model'   },
       { cmd: '/uncensored',  desc: 'Load Prior Uncensored model' },
+      { cmd: '/beta',        desc: 'Load Prior BETA model'       },
       { cmd: '/usage',       desc: 'Token usage today'          },
       { cmd: '/learn',       desc: 'Learn this directory → prior.md' },
       { cmd: '/login',       desc: 'Sign in'           },
@@ -1526,6 +1627,11 @@ async function startChat(opts = {}) {
             console.log(c.warn('  ✓  Prior Uncensored Model Loaded\n'));
             return loop();
 
+          case '/beta':
+            currentModel = 'prior-beta';
+            console.log(c.brand('  ✓  Prior BETA Model Loaded') + c.muted('  · slower, much stronger reasoning\n'));
+            return loop();
+
           case '/learn': {
             // Sanity check — warn if not a project directory
             const cwdBase = path.basename(process.cwd()).toLowerCase();
@@ -1908,6 +2014,7 @@ Be concise but thorough — this summary replaces the full history to save conte
             console.log(c.muted('  /clear               ') + 'Clear screen');
             console.log(c.muted('  /censored            ') + 'Load Prior Standard model');
             console.log(c.muted('  /uncensored          ') + 'Load Prior Uncensored model');
+            console.log(c.muted('  /beta                ') + 'Load Prior BETA model (slower, stronger reasoning)');
             console.log(c.muted('  /usage               ') + 'Token usage for today');
             console.log(c.muted('  /learn               ') + 'Scan directory and write prior.md context file');
             console.log(c.muted('  /login               ') + 'Sign in to a different account');
@@ -1959,6 +2066,11 @@ Be concise but thorough — this summary replaces the full history to save conte
         try {
           const confirm = async ({ name, args }) => {
             spinStop();
+            if (name === 'send_message') {
+              const verdict = await askMessageApproval(args || {}, rl);
+              if (verdict.action !== 'deny') spinStart(verdict.action === 'accept' ? 'sending…' : 'rewriting…');
+              return verdict;
+            }
             const PROMPTS = {
               run_command:  'Run this command?',
               file_write:   'Write this file?',
@@ -1971,7 +2083,7 @@ Be concise but thorough — this summary replaces the full history to save conte
 
           _currentAbortController = new AbortController();
           await runAgent({
-            messages:       [...chatHistory, { role: 'user', content: injectToolHint(expandedInput) }],
+            messages:       [...chatHistory, { role: 'user', content: injectToolHint(expandedInput, isOrg) }],
             model:          currentModel,
             cwd:            process.cwd(),
             projectContext,
@@ -2175,11 +2287,17 @@ program
     let hadError     = false;
     try {
       await runAgent({
-        messages:       [{ role: 'user', content: injectToolHint(message) }],
+        messages:       [{ role: 'user', content: injectToolHint(message, decodeToken(getToken() || '').role === 'organization') }],
         model:          opts.model || null,
         cwd,
         projectContext,
         confirm: async ({ name }) => {
+          // Messaging a real person always requires the interactive preview,
+          // so --yes must never be able to auto-send one from a script.
+          if (name === 'send_message') {
+            console.error(c.warn('  ⚠ send_message needs the interactive preview — use `prior chat` to send a message.'));
+            return false;
+          }
           if (opts.yes) return true;
           console.error(c.warn(`  ⚠ Skipping ${name} — re-run with --yes to allow tool actions in one-shot mode.`));
           return false;
@@ -2188,6 +2306,12 @@ program
           switch (ev.type) {
             case 'tool_start':
               if (!opts.quiet) console.error(c.dim(`  ◈ ${ev.name}`));
+              break;
+            case 'tool_done':
+              if (!opts.quiet && ev.name === 'username_lookup') {
+                const rows = usernameLookupLines(ev.preview);
+                if (rows.length) console.error('\n' + rows.join('\n'));
+              }
               break;
             case 'tool_error':
               if (!opts.quiet) console.error(c.err(`  ✗ ${ev.name}: ${ev.error}`));

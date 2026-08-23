@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.8.0] - 2026-08-22
+- **Prior BETA model** — a third model alongside Standard and Uncensored, tuned for harder reasoning and multi-step work. Switch with `/beta`; it is slower per reply but noticeably stronger. Organization accounts only
+- **Message a friend from the terminal** — `message <user> about <topic>` drafts a Prior Network direct message and shows it for approval before anything is sent. Approve it, discard it, hit regenerate for a different take, or give custom instructions ("make it formal", "5 paragraphs") and Prior rewrites it. Messages now also push live to the recipient and trigger their offline email notification
+- **Username lookup** — `lookup <username>` searches ~400 social networks plus Facebook, Instagram, Threads and TikTok for public profiles under that handle, and prints every match. Full names work too (`lookup Juan Dela Cruz`) — they are expanded into the usual handle spellings. Results are filtered against the upstream false-positive list, which cut a typical lookup from 56 noisy hits to 26 credible ones. Organization accounts only
+- Fixed: tool calls written as an unclosed `<tool_name attr="value">` tag were silently dropped instead of being executed
+
+
 ## [1.7.16] - 2026-06-11
 - **`file_list` now caps at 200 items** (directories first, then files, with an "…N more" note) — listing a huge directory like `C:\Windows\System32` no longer floods the model's context window. An unbounded listing could exceed the context limit and degrade the response
 - Narrow the path or use `file_search` / `file_glob` to dig into large directories
