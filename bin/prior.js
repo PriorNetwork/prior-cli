@@ -12,7 +12,7 @@ const { version } = require('../package.json');
 
 const api = require('../lib/api');
 const { renderMarkdown } = require('../lib/render');
-const { getToken, getUsername, saveAuth, clearAuth } = require('../lib/config');
+const { getToken, getUsername, saveAuth, clearAuth, getConfig, saveConfig } = require('../lib/config');
 const { runAgent, CONFIRM_TOOLS } = require('../lib/agent');
 
 // ── Packaged-executable detection + self-update support ─────────
@@ -1009,6 +1009,10 @@ async function startChat(opts = {}) {
   const user = getUsername();
   const payload = decodeToken(getToken() || '');
   const isOrg = payload.role === 'organization';
+  // Persisted across sessions: when on, file writes/edits/deletes and shell
+  // commands run without the [Y/n] gate. Sending a message is never auto-
+  // approved - the draft preview is the whole point of that flow.
+  let autoApprove = getConfig().autoApprove === true;
 
   // ── Readline needed early for ToS prompt ─────────────────────
   const rl = readline.createInterface({
@@ -1024,7 +1028,7 @@ async function startChat(opts = {}) {
           .map(s => '@' + (s.isDir ? s.ref + '/' : s.ref));
         return [matches, '@' + at[1]];
       }
-      const cmds = ['/help', '/clear', '/censored', '/uncensored', '/beta', '/login', '/logout', '/exit'];
+      const cmds = ['/help', '/clear', '/censored', '/uncensored', '/beta', '/auto', '/login', '/logout', '/exit'];
       if (!line.startsWith('/')) return [[], line];
       const hits = cmds.filter(cmd => cmd.startsWith(line));
       return [hits, line];
@@ -1052,7 +1056,7 @@ async function startChat(opts = {}) {
   );
   console.log(accountBadge);
   console.log(c.muted(`  ${cwdShort}`));
-  console.log(c.ok('  ◉') + c.muted('  Agent mode  ') + c.dim('· read  edit  search  web  shell  image  ·  @file to attach'));
+  console.log(c.ok('  ◉') + c.muted('  Agent mode  ') + c.dim('· read  edit  search  web  shell  image  ·  @file to attach') + (autoApprove ? c.warn('  ·  auto-approve ON') : ''));
 
   console.log(DIVIDER);
   console.log(c.muted('  /help  /clear  /update  /compact  /timer  /save  /load  /saves  /delete  /exit'));
@@ -1084,6 +1088,7 @@ async function startChat(opts = {}) {
       { cmd: '/censored',    desc: 'Load Prior Standard model'   },
       { cmd: '/uncensored',  desc: 'Load Prior Uncensored model' },
       { cmd: '/beta',        desc: 'Load Prior BETA model'       },
+      { cmd: '/auto',        desc: 'Toggle auto-approve for tools' },
       { cmd: '/usage',       desc: 'Token usage today'          },
       { cmd: '/learn',       desc: 'Learn this directory → prior.md' },
       { cmd: '/login',       desc: 'Sign in'           },
@@ -1611,7 +1616,7 @@ async function startChat(opts = {}) {
             banner();
             console.log(DIVIDER);
             console.log(c.brand('  Prior AI') + c.muted('  ·  ') + c.muted(`@${user}`));
-            console.log(c.ok('  ◉') + c.muted('  Agent mode  ') + c.dim('· read  edit  search  web  shell  image  ·  @file to attach'));
+            console.log(c.ok('  ◉') + c.muted('  Agent mode  ') + c.dim('· read  edit  search  web  shell  image  ·  @file to attach') + (autoApprove ? c.warn('  ·  auto-approve ON') : ''));
             console.log(DIVIDER);
             console.log('');
             return loop();
@@ -1631,6 +1636,18 @@ async function startChat(opts = {}) {
             currentModel = 'prior-beta';
             console.log(c.brand('  ✓  Prior BETA Model Loaded') + c.muted('  · slower, much stronger reasoning\n'));
             return loop();
+
+          case '/auto': {
+            autoApprove = !autoApprove;
+            saveConfig({ ...getConfig(), autoApprove });
+            if (autoApprove) {
+              console.log(c.warn('  ✓  Auto-approve ON') + c.muted('  · file writes, edits, deletes and shell commands run without asking'));
+              console.log(c.muted('     Sending a message still shows its preview. /auto again to turn off.\n'));
+            } else {
+              console.log(c.ok('  ✓  Auto-approve OFF') + c.muted('  · you will be asked before each file or shell action\n'));
+            }
+            return loop();
+          }
 
           case '/learn': {
             // Sanity check — warn if not a project directory
@@ -2015,6 +2032,7 @@ Be concise but thorough — this summary replaces the full history to save conte
             console.log(c.muted('  /censored            ') + 'Load Prior Standard model');
             console.log(c.muted('  /uncensored          ') + 'Load Prior Uncensored model');
             console.log(c.muted('  /beta                ') + 'Load Prior BETA model (slower, stronger reasoning)');
+            console.log(c.muted('  /auto                ') + 'Toggle auto-approve (run file/shell actions without asking)');
             console.log(c.muted('  /usage               ') + 'Token usage for today');
             console.log(c.muted('  /learn               ') + 'Scan directory and write prior.md context file');
             console.log(c.muted('  /login               ') + 'Sign in to a different account');
@@ -2071,6 +2089,7 @@ Be concise but thorough — this summary replaces the full history to save conte
               if (verdict.action !== 'deny') spinStart(verdict.action === 'accept' ? 'sending…' : 'rewriting…');
               return verdict;
             }
+            if (autoApprove) { spinStart('working…'); return true; }
             const PROMPTS = {
               run_command:  'Run this command?',
               file_write:   'Write this file?',

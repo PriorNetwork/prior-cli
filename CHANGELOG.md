@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.9.0] - 2026-08-24
+- **`/auto` — skip the approval prompt.** By default Prior asks before writing a file, editing one, deleting one, or running a shell command. `/auto` turns that off so it just does the work, and the setting persists across sessions. Turn it back on with `/auto` again
+- While auto-approve is on, the header shows `auto-approve ON` so it is never a surprise
+- Sending a message is deliberately excluded — the draft preview always appears, since approving the wording is the point of that flow
+
+
 ## [1.8.0] - 2026-08-22
 - **Prior BETA model** — a third model alongside Standard and Uncensored, tuned for harder reasoning and multi-step work. Switch with `/beta`; it is slower per reply but noticeably stronger. Organization accounts only
 - **Message a friend from the terminal** — `message <user> about <topic>` drafts a Prior Network direct message and shows it for approval before anything is sent. Approve it, discard it, hit regenerate for a different take, or give custom instructions ("make it formal", "5 paragraphs") and Prior rewrites it. Messages now also push live to the recipient and trigger their offline email notification
