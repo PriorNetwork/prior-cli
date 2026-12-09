@@ -993,6 +993,93 @@ async function checkOrgTos(rl) {
 }
 
 // ── Interactive Chat ───────────────────────────────────────────
+// ── Multi-line paste guard ───────────────────────────────────────
+// readline treats every newline as Enter, so pasting a multi-line prompt used
+// to fire each line off as its own message. Newlines inside a paste become ¶ in
+// the input line instead (restored to \n on submit), so a paste never sends
+// itself; the user presses Enter once to send the whole thing.
+// Detection: bracketed-paste markers when the terminal sends them, otherwise a
+// burst heuristic (Windows consoles often drop the markers): a newline with more
+// text after it in the same chunk, or a lone Enter right on the heels of one.
+const PASTE_NL = '¶';
+const PASTE_BURST_MS = 25;
+
+function installPasteGuard() {
+  const stdin = process.stdin;
+  if (!stdin.isTTY || stdin._priorPasteGuard) return;
+  stdin._priorPasteGuard = true;
+
+  const { StringDecoder } = require('string_decoder');
+  const decoder = new StringDecoder('utf8');
+  let bracketed = false;   // inside \x1b[200~ … \x1b[201~
+  let lastPasteAt = 0;     // time of the last chunk that held a pasted newline
+
+  const toPasted = s => s.replace(/\r\n?|\n/g, PASTE_NL).replace(/\t/g, '  ');
+
+  const transform = str => {
+    let out = '';
+    let rest = str;
+    // Bracketed paste: everything between the markers is pasted text
+    while (rest.length) {
+      if (bracketed) {
+        const end = rest.indexOf('\x1b[201~');
+        if (end === -1) { out += toPasted(rest); rest = ''; break; }
+        out += toPasted(rest.slice(0, end));
+        rest = rest.slice(end + 6);
+        bracketed = false;
+        lastPasteAt = Date.now();
+      } else {
+        const start = rest.indexOf('\x1b[200~');
+        if (start === -1) break;
+        out += rest.slice(0, start);
+        rest = rest.slice(start + 6);
+        bracketed = true;
+      }
+    }
+    if (!rest.length) return out;
+
+    // No markers: burst heuristic on what is left
+    const now = Date.now();
+    if (/^[\r\n]+$/.test(rest)) {
+      // A lone Enter is a real Enter unless it lands mid-burst of a paste
+      if (now - lastPasteAt < PASTE_BURST_MS) { lastPasteAt = now; return out + toPasted(rest); }
+      return out + rest;
+    }
+    const inner = rest.replace(/[\r\n]+$/, '');
+    if (/[\r\n]/.test(inner)) {
+      // Newline followed by more text in one chunk: a paste. A trailing newline
+      // belongs to it too, so the user still confirms with Enter.
+      lastPasteAt = now;
+      return out + toPasted(rest);
+    }
+    if (now - lastPasteAt < PASTE_BURST_MS && inner.length) {
+      lastPasteAt = now;   // continuation chunk of a paste that was split up
+      return out + toPasted(rest);
+    }
+    return out + rest;
+  };
+
+  const origEmit = stdin.emit;
+  stdin.emit = function (event, chunk, ...args) {
+    if (event === 'data' && chunk != null) {
+      const wasBuf = Buffer.isBuffer(chunk);
+      const str = wasBuf ? decoder.write(chunk) : String(chunk);
+      const res = transform(str);
+      if (!res.length) return true;
+      chunk = wasBuf ? Buffer.from(res, 'utf8') : res;
+    }
+    return origEmit.call(this, event, chunk, ...args);
+  };
+
+  // Ask the terminal for paste markers; switch them off again on exit
+  if (process.stdout.isTTY) {
+    process.stdout.write('\x1b[?2004h');
+    process.on('exit', () => { try { process.stdout.write('\x1b[?2004l'); } catch {} });
+  }
+}
+
+const restorePasted = s => s.split(PASTE_NL).join('\n');
+
 async function startChat(opts = {}) {
   // If not logged in, prompt inline instead of erroring out
   if (!getToken()) {
@@ -1013,6 +1100,8 @@ async function startChat(opts = {}) {
   // commands run without the [Y/n] gate. Sending a message is never auto-
   // approved - the draft preview is the whole point of that flow.
   let autoApprove = getConfig().autoApprove === true;
+
+  installPasteGuard();
 
   // ── Readline needed early for ToS prompt ─────────────────────
   const rl = readline.createInterface({
@@ -1385,8 +1474,9 @@ async function startChat(opts = {}) {
 
   const loop = () => {
     const isML = _mlBuf.length > 0;
-    rl.question(isML ? ML_PROMPT() : PROMPT(), async raw => {
+    rl.question(isML ? ML_PROMPT() : PROMPT(), async pastedRaw => {
       clearSuggestions();
+      const raw = restorePasted(pastedRaw);
 
       // Backslash continuation — collect lines until one doesn't end with \
       if (raw.endsWith('\\')) {
