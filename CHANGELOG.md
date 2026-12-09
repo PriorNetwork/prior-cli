@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.9.1] - 2026-12-09
+- **Multi-line paste works.** Pasting a prompt with line breaks used to send every line as its own message, because each newline counted as Enter. A paste now stays in the input as one message, with its line breaks shown as `¶`. Press Enter once to send it all. Works with bracketed paste and in Windows consoles that do not send paste markers
+- Tabs inside a paste are turned into spaces, so they no longer trigger autocomplete
+
+
 ## [1.9.0] - 2026-08-24
 - **`/auto` — skip the approval prompt.** By default Prior asks before writing a file, editing one, deleting one, or running a shell command. `/auto` turns that off so it just does the work, and the setting persists across sessions. Turn it back on with `/auto` again
 - While auto-approve is on, the header shows `auto-approve ON` so it is never a surprise
