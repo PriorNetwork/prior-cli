@@ -117,6 +117,7 @@ prior run --yes "in config.js bump the timeout to 30s"   # --yes auto-approves e
 | `/uncensored` | Load Prior Uncensored model |
 | `/censored` | Load Prior Standard model |
 | `/beta` | Load Prior BETA model — slower, stronger reasoning |
+| `/support` | Prior Support: accept/decline a staff invite, run/skip a task, end the session |
 | `/auto` | Toggle auto-approve — run file and shell actions without asking |
 | `/exit` | Exit the CLI |
 

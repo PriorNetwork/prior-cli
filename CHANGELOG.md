@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.10.0] - 2026-12-09
+- **Prior Support (remote help).** Prior staff can now help you inside your Prior CLI. Staff send an invite, and you accept it with `/support accept` (or `/support decline`). Each task they send shows up for you to approve with `/support run` or decline with `/support skip`. Your own Prior then does the work on your PC, and the output goes back to them
+- You stay in control: every file change or command still asks you y/N during a session, even with `/auto` on. A `[support · @staff]` tag shows in your prompt the whole time. `/support end` (or quitting) stops it, and sessions expire after 2 hours
+- Only Prior staff can start a session. Checked on the server: an Organization account working from Prior's own PC. Nobody else can start one, and there is no open shell: staff can only send tasks you approve
+
+
 ## [1.9.1] - 2026-12-09
 - **Multi-line paste works.** Pasting a prompt with line breaks used to send every line as its own message, because each newline counted as Enter. A paste now stays in the input as one message, with its line breaks shown as `¶`. Press Enter once to send it all. Works with bracketed paste and in Windows consoles that do not send paste markers
 - Tabs inside a paste are turned into spaces, so they no longer trigger autocomplete

@@ -14,6 +14,7 @@ const api = require('../lib/api');
 const { renderMarkdown } = require('../lib/render');
 const { getToken, getUsername, saveAuth, clearAuth, getConfig, saveConfig } = require('../lib/config');
 const { runAgent, CONFIRM_TOOLS } = require('../lib/agent');
+const support = require('../lib/support');
 
 // ── Packaged-executable detection + self-update support ─────────
 // True when running as a bundled single-file binary (pkg) rather than via Node+npm.
@@ -1117,7 +1118,7 @@ async function startChat(opts = {}) {
           .map(s => '@' + (s.isDir ? s.ref + '/' : s.ref));
         return [matches, '@' + at[1]];
       }
-      const cmds = ['/help', '/clear', '/censored', '/uncensored', '/beta', '/auto', '/login', '/logout', '/exit'];
+      const cmds = ['/help', '/clear', '/censored', '/uncensored', '/beta', '/auto', '/support', '/login', '/logout', '/exit'];
       if (!line.startsWith('/')) return [[], line];
       const hits = cmds.filter(cmd => cmd.startsWith(line));
       return [hits, line];
@@ -1156,6 +1157,7 @@ async function startChat(opts = {}) {
   const chatHistory = [];
   let currentModel            = opts.model || null;
   let _currentAbortController = null;
+  let _relay                  = null;   // Prior Support output relay for the running task
   let _pendingImages          = [];   // set by alt+v clipboard paste (supports multiple)
 
   // ── Live slash-command suggestions ──────────────────────────
@@ -1177,6 +1179,7 @@ async function startChat(opts = {}) {
       { cmd: '/censored',    desc: 'Load Prior Standard model'   },
       { cmd: '/uncensored',  desc: 'Load Prior Uncensored model' },
       { cmd: '/beta',        desc: 'Load Prior BETA model'       },
+      { cmd: '/support',     desc: 'Prior Support: accept / run / skip / end' },
       { cmd: '/auto',        desc: 'Toggle auto-approve for tools' },
       { cmd: '/usage',       desc: 'Token usage today'          },
       { cmd: '/learn',       desc: 'Learn this directory → prior.md' },
@@ -1464,10 +1467,207 @@ async function startChat(opts = {}) {
     console.log(c.muted(`  ─────────────────────────────────────────────────`));
     console.log(c.muted(`  Session ended  ·  ${msgCount} message${msgCount !== 1 ? 's' : ''}  ·  ${dur}`));
     console.log('');
-    process.exit(0);
+    // Close any live support session so the other side isn't left hanging
+    const live = sup.ownerSession ? sup.ownerSession.id : sup.userSession ? sup.userSession.id : null;
+    if (!live) process.exit(0);
+    Promise.race([support.end(live).catch(() => {}), new Promise(r => setTimeout(r, 1500))])
+      .finally(() => process.exit(0));
   });
 
-  const PROMPT    = () => c.brand('  ❯ ');
+  // ── Prior Support (remote help) ─────────────────────────────
+  // Owner side (org account + this PC's key, enforced by the backend):
+  //   /support <user> invites them; plain input then becomes tasks for their PC.
+  // User side: invites and tasks arrive by polling and are only ever acted on
+  // through an explicit /support accept|run; file changes and commands keep
+  // asking y/N even with /auto on.
+  const sup = {
+    ownerSession: null,   // { id, user }           this CLI is helping someone
+    userSession:  null,   // { id, owner, status }  someone is helping this user
+    seenTasks:    new Set(),
+    taskQueue:    [],
+    pendingTask:  null,   // task shown to the user, waiting for run/skip
+    evAfter:      0,
+    timer:        null,
+  };
+  const supActive = () => !!(sup.userSession && sup.userSession.status === 'active');
+
+  // Print without trampling the line the user is typing
+  const printAbove = text => {
+    if (_currentAbortController) { console.log(text); return; }
+    readline.clearLine(process.stdout, 0);
+    readline.cursorTo(process.stdout, 0);
+    console.log(text);
+    rl._refreshLine();
+  };
+
+  const showNextTask = () => {
+    if (sup.pendingTask || !sup.taskQueue.length || !supActive()) return;
+    sup.pendingTask = sup.taskQueue.shift();
+    printAbove([
+      '',
+      c.warn('  ◈  Support task from @' + sup.userSession.owner + ':'),
+      c.bold('     ' + sup.pendingTask.prompt.split('\n').join('\n     ')),
+      c.muted('     /support run') + '  to let Prior do it   ' + c.muted('·') + '   ' + c.muted('/support skip') + '  to decline',
+      '',
+    ].join('\n'));
+  };
+
+  const userPoll = async () => {
+    if (!getToken()) return;
+    const d = await support.poll();
+    const s = d.session;
+    if (!s) {
+      if (sup.userSession) {
+        let why = '';
+        try { const st = await support.status(sup.userSession.id); if (st.reason) why = ` (${st.reason})`; } catch {}
+        sup.userSession = null; sup.pendingTask = null; sup.taskQueue = []; sup.seenTasks.clear();
+        printAbove(c.muted(`\n  ◈  Prior Support session ended${why}.\n`));
+      }
+      return;
+    }
+    const isNew = !sup.userSession || sup.userSession.id !== s.id;
+    sup.userSession = { id: s.id, owner: s.owner, status: s.status };
+    if (s.status === 'invited' && isNew) {
+      printAbove([
+        '',
+        c.warn('  ┌ Prior Support ───────────────────────────────────────────'),
+        c.warn('  │ ') + c.bold(`@${s.owner}`) + ' from Prior wants to connect to help you.',
+        c.warn('  │ ') + 'They can send tasks for Prior to run on this PC. You approve',
+        c.warn('  │ ') + 'each task, and every file change or command still asks you.',
+        c.warn('  │   ') + c.bold('/support accept') + c.muted('   ·   ') + c.bold('/support decline'),
+        c.warn('  └──────────────────────────────────────────────────────────'),
+        '',
+      ].join('\n'));
+    }
+    if (s.status === 'active') {
+      for (const t of d.tasks || []) {
+        if (sup.seenTasks.has(t.id)) continue;
+        sup.seenTasks.add(t.id);
+        sup.taskQueue.push({ id: t.id, prompt: t.prompt });
+      }
+      showNextTask();
+    }
+  };
+
+  const renderOwnerEvent = ev => {
+    const who = '@' + sup.ownerSession.user;
+    switch (ev.type) {
+      case 'accepted':      return printAbove(c.ok(`\n  ✓  ${who} accepted. Type a task and Prior will run it on their PC.\n`));
+      case 'task_approved': return printAbove(c.ok(`  ▶  ${who} approved the task — running…`));
+      case 'task_declined': return printAbove(c.warn(`  ✗  ${who} declined the task.`));
+      case 'task_done':     return printAbove(c.ok(`  ✓  Task finished on ${who}'s PC.\n`));
+      case 'ended':         return printAbove(c.muted(`\n  ◈  Support session with ${who} ended (${ev.reason}).\n`));
+      case 'output': {
+        const t = String(ev.text || '');
+        if (ev.kind === 'text')   return printAbove(c.brand(`\n  ${who}'s Prior`) + '\n\n' + renderMarkdown(t));
+        if (ev.kind === 'tool')   return printAbove(c.muted(`  ⚙  ${t}`));
+        if (ev.kind === 'error')  return printAbove(c.err(`  ✗  ${t}`));
+        if (ev.kind === 'result') {
+          const lines = t.split('\n');
+          const shown = lines.slice(0, 25).map(l => c.dim('     ' + l)).join('\n');
+          return printAbove(shown + (lines.length > 25 ? c.muted(`\n     … ${lines.length - 25} more lines`) : ''));
+        }
+        return printAbove(c.muted(`  ◦  ${t}`));
+      }
+    }
+  };
+
+  const ownerPoll = async () => {
+    let d;
+    try { d = await support.events(sup.ownerSession.id, sup.evAfter); }
+    catch (e) {
+      if (e.status === 403 || e.status === 404) {
+        printAbove(c.muted(`\n  ◈  Support session with @${sup.ownerSession.user} is no longer available (${e.message}).\n`));
+        sup.ownerSession = null;
+      }
+      return;
+    }
+    for (const ev of d.events) { sup.evAfter = ev.seq; renderOwnerEvent(ev); }
+    if (d.session.status === 'ended') sup.ownerSession = null;
+  };
+
+  const scheduleSupport = ms => {
+    clearTimeout(sup.timer);
+    const wait = ms != null ? ms : sup.ownerSession ? 2000 : sup.userSession ? 3000 : 30000;
+    sup.timer = setTimeout(async () => {
+      try { if (sup.ownerSession) await ownerPoll(); else await userPoll(); } catch {}
+      scheduleSupport();
+    }, wait);
+  };
+  scheduleSupport(1500);
+
+  // Returns an approved task to run now, or null when the command is fully handled
+  const handleSupportCommand = async arg => {
+    const [rawSub = ''] = arg.split(/\s+/);
+    const sub = rawSub.toLowerCase();
+    const s   = sup.userSession;
+    try {
+      switch (sub) {
+        case '': {
+          if (sup.ownerSession) console.log(c.muted(`  ◈  Helping @${sup.ownerSession.user}. Type a task, or /support end.\n`));
+          else if (s && s.status === 'active') console.log(c.muted(`  ◈  @${s.owner} from Prior is helping you. /support end stops it any time.\n`));
+          else if (s) console.log(c.muted(`  ◈  @${s.owner} wants to help: /support accept or /support decline\n`));
+          else if (support.isOwnerPc()) console.log(c.muted('  ◈  /support <username> to start helping a Prior CLI user.\n'));
+          else console.log(c.muted('  ◈  Support sessions are started by Prior staff. Need help? Ask in the Prior Discord.\n'));
+          return null;
+        }
+        case 'accept':
+        case 'decline': {
+          if (!s || s.status !== 'invited') { console.log(c.muted('  No support invite waiting.\n')); return null; }
+          await support.respond(s.id, sub === 'accept');
+          if (sub === 'accept') {
+            s.status = 'active';
+            console.log(c.ok(`  ✓  Connected. @${s.owner} can now send tasks; you approve each one.`));
+            console.log(c.muted('     File changes and commands will always ask you first (auto-approve is paused).'));
+            console.log(c.muted('     End it any time with /support end.\n'));
+          } else {
+            sup.userSession = null;
+            console.log(c.muted('  Declined.\n'));
+          }
+          scheduleSupport(500);
+          return null;
+        }
+        case 'run':
+        case 'skip': {
+          const t = sup.pendingTask;
+          if (!t || !supActive()) { console.log(c.muted('  No support task waiting.\n')); return null; }
+          await support.respondTask(s.id, t.id, sub === 'run');
+          sup.pendingTask = null;
+          if (sub === 'skip') { console.log(c.muted('  Skipped.\n')); showNextTask(); return null; }
+          return { ...t, owner: s.owner, sessionId: s.id };
+        }
+        case 'end': {
+          if (sup.ownerSession) { await support.end(sup.ownerSession.id); }
+          else if (s)           { await support.end(s.id); sup.userSession = null; sup.pendingTask = null; sup.taskQueue = []; }
+          else { console.log(c.muted('  No support session to end.\n')); return null; }
+          console.log(c.muted('  ◈  Support session ended.\n'));
+          scheduleSupport(300);
+          return null;
+        }
+        default: {
+          if (!support.isOwnerPc()) {
+            console.log(c.muted('  ◈  Support sessions are started by Prior staff. Need help? Ask in the Prior Discord.\n'));
+            return null;
+          }
+          if (sup.ownerSession) { console.log(c.warn(`  Already helping @${sup.ownerSession.user}. /support end first.\n`)); return null; }
+          const d = await support.invite(rawSub.replace(/^@/, ''));
+          sup.ownerSession = { id: d.session.id, user: d.session.user };
+          sup.evAfter = 0;
+          console.log(c.ok(`  ✓  Invite sent to @${d.session.user}.`) + c.muted(' Their Prior CLI shows it within ~30 s (it must be open).'));
+          console.log(c.muted('     Once they accept, everything you type is sent to their Prior as a task. /support end to stop.\n'));
+          scheduleSupport(1000);
+          return null;
+        }
+      }
+    } catch (e) {
+      console.log(c.err(`  ✗  ${e.message}\n`));
+      return null;
+    }
+  };
+
+  const PROMPT    = () =>
+    (supActive()      ? c.warn(`  [support · @${sup.userSession.owner}]`) :
+     sup.ownerSession ? c.warn(`  [remote · @${sup.ownerSession.user}]`) : '') + c.brand('  ❯ ');
   const ML_PROMPT = () => c.brand('  … ');
 
   let _mlBuf = []; // multiline accumulation (\ continuation)
@@ -1484,10 +1684,27 @@ async function startChat(opts = {}) {
         return loop();
       }
       _mlBuf.push(raw);
-      const input = _mlBuf.join('\n').trim();
+      let input = _mlBuf.join('\n').trim();
       _mlBuf = [];
 
       if (!input) return loop();
+
+      // ── Prior Support ───────────────────────────────────────
+      let supportTask = null;
+      if (input === '/support' || input.startsWith('/support ')) {
+        supportTask = await handleSupportCommand(input.slice(8).trim());
+        if (!supportTask) return loop();
+        input = `[Prior Support task from @${supportTask.owner}, approved by me] ${supportTask.prompt}`;
+        console.log(c.warn(`\n  ◈  Running support task from @${supportTask.owner}`));
+      } else if (sup.ownerSession && !input.startsWith('/')) {
+        try {
+          await support.sendTask(sup.ownerSession.id, input);
+          console.log(c.muted(`  →  Sent to @${sup.ownerSession.user}. Waiting for them to approve…\n`));
+        } catch (e) {
+          console.log(c.err(`  ✗  ${e.message}\n`));
+        }
+        return loop();
+      }
 
       // ── Slash commands ──────────────────────────────────────
       if (input.startsWith('/')) {
@@ -2123,6 +2340,7 @@ Be concise but thorough — this summary replaces the full history to save conte
             console.log(c.muted('  /uncensored          ') + 'Load Prior Uncensored model');
             console.log(c.muted('  /beta                ') + 'Load Prior BETA model (slower, stronger reasoning)');
             console.log(c.muted('  /auto                ') + 'Toggle auto-approve (run file/shell actions without asking)');
+            console.log(c.muted('  /support             ') + 'Prior Support: accept / decline an invite, run / skip a task, end');
             console.log(c.muted('  /usage               ') + 'Token usage for today');
             console.log(c.muted('  /learn               ') + 'Scan directory and write prior.md context file');
             console.log(c.muted('  /login               ') + 'Sign in to a different account');
@@ -2179,7 +2397,8 @@ Be concise but thorough — this summary replaces the full history to save conte
               if (verdict.action !== 'deny') spinStart(verdict.action === 'accept' ? 'sending…' : 'rewriting…');
               return verdict;
             }
-            if (autoApprove) { spinStart('working…'); return true; }
+            // auto-approve is paused while a support session is active
+            if (autoApprove && !supActive()) { spinStart('working…'); return true; }
             const PROMPTS = {
               run_command:  'Run this command?',
               file_write:   'Write this file?',
@@ -2191,6 +2410,7 @@ Be concise but thorough — this summary replaces the full history to save conte
           };
 
           _currentAbortController = new AbortController();
+          _relay = supportTask ? support.createRelay(supportTask.sessionId, supportTask.id) : null;
           await runAgent({
             messages:       [...chatHistory, { role: 'user', content: injectToolHint(expandedInput, isOrg) }],
             model:          currentModel,
@@ -2200,6 +2420,7 @@ Be concise but thorough — this summary replaces the full history to save conte
             confirm,
             signal:         _currentAbortController.signal,
             send: ev => {
+              if (_relay) _relay.event(ev);
               switch (ev.type) {
 
                 case 'thinking':
@@ -2290,7 +2511,9 @@ Be concise but thorough — this summary replaces the full history to save conte
           }
         } finally {
           _currentAbortController = null;
+          if (_relay) { await _relay.finish(); _relay = null; }
         }
+        if (supportTask) showNextTask();
 
         chatHistory.push({ role: 'user', content: expandedInput });
         if (responseText) chatHistory.push({ role: 'assistant', content: responseText });
